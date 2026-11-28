@@ -25,13 +25,15 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def make_store(clock: FakeClock):
+def make_store(clock: FakeClock, tmp_path):
     def _make(
         world_size: int = 2,
         lease_ttl: float = 30.0,
         reap_interval: float = 1.0,
         default_wait: float = 5.0,
         max_wait: float = 300.0,
+        data_dir: str | None = None,
+        max_shard_bytes: int = 0,
     ) -> RendezvousStore:
         settings = Settings(
             world_size=world_size,
@@ -39,6 +41,8 @@ def make_store(clock: FakeClock):
             reap_interval=reap_interval,
             max_wait=max_wait,
             default_wait=default_wait,
+            data_dir=data_dir or str(tmp_path / "data"),
+            max_shard_bytes=max_shard_bytes,
         )
         return RendezvousStore(settings, time_func=clock)
 

@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+#: 单个分片的默认体积上限（512 MiB）；置 0 表示不限制
+DEFAULT_MAX_SHARD_BYTES = 512 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -18,6 +21,10 @@ class Settings:
     max_wait: float
     #: 等组请求默认超时（秒）
     default_wait: float
+    #: 检查点分片与已发布检查点的落盘根目录
+    data_dir: str = "data"
+    #: 单个二进制分片允许的最大字节数，0 表示不限制
+    max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES
 
 
 def _get_float(name: str, default: float) -> float:
@@ -27,6 +34,16 @@ def _get_float(name: str, default: float) -> float:
     value = float(raw)
     if value <= 0:
         raise ValueError(f"{name} 必须为正数，收到: {raw}")
+    return value
+
+
+def _get_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    value = int(raw)
+    if value < minimum:
+        raise ValueError(f"{name} 必须 >= {minimum}，收到: {raw}")
     return value
 
 
@@ -40,4 +57,8 @@ def load_settings() -> Settings:
         reap_interval=_get_float("RENDEZVOUS_REAP_INTERVAL", 1.0),
         max_wait=_get_float("RENDEZVOUS_MAX_WAIT", 300.0),
         default_wait=_get_float("RENDEZVOUS_DEFAULT_WAIT", 30.0),
+        data_dir=os.getenv("RENDEZVOUS_DATA_DIR", "data") or "data",
+        max_shard_bytes=_get_int(
+            "RENDEZVOUS_MAX_SHARD_BYTES", DEFAULT_MAX_SHARD_BYTES, minimum=0
+        ),
     )

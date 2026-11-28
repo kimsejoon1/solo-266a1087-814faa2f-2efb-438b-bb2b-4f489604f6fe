@@ -14,9 +14,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 再拷业务代码
 COPY app ./app
 
-# 以非 root 用户运行
+# 以非 root 用户运行；预建检查点数据目录并赋权（compose 卷挂载到此）
 RUN useradd --create-home --uid 10001 appuser \
-    && chown -R appuser:appuser /srv
+    && mkdir -p /data \
+    && chown -R appuser:appuser /srv /data
 USER appuser
 
 EXPOSE 8000

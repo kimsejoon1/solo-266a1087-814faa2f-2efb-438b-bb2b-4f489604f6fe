@@ -18,6 +18,19 @@
   其挂起的等组请求收到 reset 通知；候补请求保留并参与下一轮。
 * 旧轮的迟到分组请求（引用的 last_round_id 已不是当前轮）一律拒绝，
   不计入新轮。
+
+检查点约定：
+
+* 当前轮组员凭轮次号 + 有效租约，按训练步上传二进制分片；不同训练步的
+  暂存目录相互隔离，分片可以交错到达。
+* 分片先写唯一临时文件，完成时原子改名为 ``rank-N``；已落盘的
+  ``(round_id, training_step, rank)`` 不能被重传覆盖（409）。
+* 阻塞磁盘 I/O 一律在状态锁外执行（``asyncio.to_thread``），写盘期间
+  报到、续租与已发布检查点读取照常处理。
+* 发布要求同轮同步全部分片落盘，且发布前后均确认轮次活跃、全组租约有效；
+  复核失败则回滚，不产生编号、不影响已发布检查点。
+* 只有更高训练步才更新最新检查点指针；所有已发布检查点不可变、持续可下载。
+* 轮次失效作废该轮在途写盘会话并清理暂存；重启只恢复已发布检查点。
 """
 
 from __future__ import annotations
@@ -28,8 +41,10 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Optional
+from pathlib import Path
+from typing import Callable, Optional
 
+from .checkpoint_fs import CheckpointFS, CheckpointMeta
 from .config import Settings
 
 logger = logging.getLogger("rendezvous.store")
@@ -66,6 +81,31 @@ class StaleRound(RendezvousError):
 class WaitTimeout(RendezvousError):
     status_code = 408
     code = "wait_timeout"
+
+
+class ShardTooLarge(RendezvousError):
+    status_code = 413
+    code = "shard_too_large"
+
+
+class ShardAlreadyExists(RendezvousError):
+    status_code = 409
+    code = "shard_already_exists"
+
+
+class StagingIncomplete(RendezvousError):
+    status_code = 409
+    code = "staging_incomplete"
+
+
+class PublishingInProgress(RendezvousError):
+    status_code = 409
+    code = "publishing_in_progress"
+
+
+class CheckpointNotFound(RendezvousError):
+    status_code = 404
+    code = "checkpoint_not_found"
 
 
 # --------------------------------------------------------------------------- #
@@ -120,6 +160,17 @@ class _Waiter:
         self.future = self.loop.create_future()
 
 
+@dataclass
+class _UploadSession:
+    """一次分片写盘会话：写盘发生在状态锁外，期间报到/续租/读取照常。"""
+
+    lease_id: str
+    round_id: int
+    training_step: int
+    rank: int
+    tmp_path: Path
+
+
 class RendezvousStore:
     def __init__(
         self,
@@ -137,6 +188,22 @@ class RendezvousStore:
         self.next_round_id = 1
         self._reaper_task: Optional[asyncio.Task] = None
         self._reaper_stop = asyncio.Event()
+        #: 等待在锁外清理的磁盘路径（轮次失效时收集，避免在工作线程里触碰事件循环）
+        self._pending_fs_cleanup: list[Path] = []
+
+        # -- 检查点状态 --
+        self.fs = CheckpointFS(settings.data_dir)
+        #: 已发布检查点索引：checkpoint_id -> 元数据
+        self._checkpoints: dict[int, CheckpointMeta] = {}
+        #: 当前最新检查点（仅被更高训练步更新）
+        self._latest: Optional[CheckpointMeta] = None
+        self.next_checkpoint_id = 1
+        #: 写盘中的分片会话，键为 (round_id, training_step, rank)
+        self._uploads: dict[tuple[int, int, int], _UploadSession] = {}
+        #: 各轮已提交/已发布的分片键，保证落盘分片不会被重传覆盖
+        self._committed: dict[int, set[tuple[int, int]]] = {}
+        #: 正在发布的 (round_id, training_step)，发布期间拒绝重入
+        self._publishing: set[tuple[int, int]] = set()
 
     # ------------------------------------------------------------------ #
     # 后台租约回收
@@ -200,7 +267,24 @@ class RendezvousStore:
                     if waiter is not None:
                         self._fail_waiter(waiter, LeaseExpired("租约已过期，等组请求终止"))
             logger.info("回收过期租约: %s", expired_ids)
-            return expired_ids
+        if expired_ids:
+            await self._flush_fs_cleanup()
+        return expired_ids
+
+    def _drain_fs_cleanup_locked(self) -> list[Path]:
+        """取出待清理路径（调用方须持有 _lock）。"""
+        paths, self._pending_fs_cleanup = self._pending_fs_cleanup, []
+        return paths
+
+    async def _flush_fs_cleanup(self) -> None:
+        """在锁外执行轮次失效累积的磁盘清理；失败仅记录日志。"""
+        async with self._lock:
+            paths = self._drain_fs_cleanup_locked()
+        for path in paths:
+            try:
+                await asyncio.to_thread(self.fs.remove_path, path)
+            except OSError:  # pragma: no cover - 防御性日志
+                logger.warning("清理暂存路径失败: %s", path)
 
     # ------------------------------------------------------------------ #
     # 内部辅助（调用方须持有 _lock）
@@ -288,6 +372,24 @@ class RendezvousStore:
             return
         self.active_round = None
         logger.warning("轮次 %d 失效（原因: %s）", round_.round_id, reason)
+
+        # 该轮所有在途分片写盘会话作废：摘除会话并安排后台清理暂存文件。
+        # 已发布检查点位于独立目录，不受轮次失效影响。
+        dead_sessions = [
+            session
+            for key, session in list(self._uploads.items())
+            if key[0] == round_.round_id
+        ]
+        for session in dead_sessions:
+            self._uploads.pop((session.round_id, session.training_step, session.rank), None)
+        dead_steps = {(s.round_id, s.training_step) for s in dead_sessions}
+        for step, _rank in self._committed.pop(round_.round_id, set()):
+            dead_steps.add((round_.round_id, step))
+        for session in dead_sessions:
+            self._pending_fs_cleanup.append(session.tmp_path)
+        for rid, step in dead_steps:
+            self._pending_fs_cleanup.append(self.fs.staging_dir(rid, step))
+
         for inst in round_.members:
             # 过期记录可能已被 reap 流程摘除，需判存在
             if inst.instance_id not in self._instances:
@@ -446,6 +548,327 @@ class RendezvousStore:
                 self._waiters.pop(lease_id, None)
 
     # ------------------------------------------------------------------ #
+    # 检查点：分片上传、发布、查询、恢复
+    # ------------------------------------------------------------------ #
+    async def recover_published(self) -> None:
+        """启动期恢复：建目录、清空未发布暂存区，只加载已发布检查点。"""
+        self.fs.ensure_dirs()
+        self.fs.purge_staging()
+        metas = await asyncio.to_thread(self.fs.scan_published)
+        self._checkpoints = {meta.checkpoint_id: meta for meta in metas}
+        if metas:
+            self.next_checkpoint_id = max(m.checkpoint_id for m in metas) + 1
+            self._latest = max(metas, key=lambda m: m.training_step)
+            logger.info(
+                "恢复 %d 个已发布检查点，最新 checkpoint_id=%d step=%d",
+                len(metas),
+                self._latest.checkpoint_id,
+                self._latest.training_step,
+            )
+        else:
+            self._latest = None
+
+    def _authorize_round_member_locked(
+        self, lease_id: str, round_id: int
+    ) -> tuple[Instance, Round]:
+        """校验：租约有效 -> 轮次存在且仍活跃 -> 持租约者是该轮组员。"""
+        inst = self._resolve_lease_sync(lease_id)
+        round_ = self.active_round
+        if round_ is None or round_.round_id != round_id:
+            raise StaleRound(f"轮次 {round_id} 不存在或已失效，不能写入该轮检查点")
+        if inst.member_of != round_.round_id or inst not in round_.members:
+            raise InvalidState("当前租约不属于该轮次的组员，不能上传该轮分片")
+        return inst, round_
+
+    def _resolve_lease_sync(self, lease_id: str) -> Instance:
+        """:meth:`_resolve_lease` 的同步版（调用方已持有锁，内部无 await 点）。"""
+        instance_id = self._lease_index.get(lease_id)
+        if instance_id is None:
+            raise InvalidLease("lease_id 不存在：可能已过期被清除，请重新报到")
+        inst = self._instances[instance_id]
+        if inst.expires_at <= self._time():
+            self._purge_instance_locked(inst)
+            waiter = self._waiters.pop(lease_id, None)
+            if waiter is not None:
+                self._fail_waiter(waiter, LeaseExpired("租约已过期，等组请求终止"))
+            raise LeaseExpired("租约已过期，请重新报到")
+        return inst
+
+    async def begin_shard_upload(
+        self, lease_id: str, round_id: int, training_step: int, rank: int
+    ) -> _UploadSession:
+        """登记一次分片写盘会话并创建临时文件；实际写盘在锁外进行。"""
+        if training_step < 0:
+            raise RendezvousError("training_step 必须 >= 0")
+        async with self._lock:
+            inst, round_ = self._authorize_round_member_locked(lease_id, round_id)
+            my_rank = round_.members.index(inst)
+            if rank != my_rank:
+                raise InvalidState(
+                    f"rank {rank} 不属于该租约：本组员在轮次 {round_id} 中的 rank 是 {my_rank}"
+                )
+            key = (round_id, training_step, rank)
+            if (training_step, rank) in self._committed.get(round_id, set()):
+                # 已落盘（含已发布）的分片不可被重传覆盖
+                raise ShardAlreadyExists(
+                    f"轮次 {round_id} 训练步 {training_step} 的 rank {rank} 分片已落盘，"
+                    "重传不会覆盖已有分片"
+                )
+            if key in self._uploads:
+                raise ShardAlreadyExists("该分片正在写盘中，不能并发重传")
+            tmp_path = await asyncio.to_thread(
+                self.fs.open_temp_shard, round_id, training_step
+            )
+            session = _UploadSession(
+                lease_id=lease_id,
+                round_id=round_id,
+                training_step=training_step,
+                rank=rank,
+                tmp_path=tmp_path,
+            )
+            self._uploads[key] = session
+            logger.info(
+                "开始上传分片: round=%d step=%d rank=%d lease=%s",
+                round_id,
+                training_step,
+                rank,
+                lease_id[:8],
+            )
+            return session
+
+    async def complete_shard_upload(
+        self, lease_id: str, round_id: int, training_step: int, rank: int
+    ) -> dict:
+        """写盘结束：校验会话后把临时文件原子改名为 rank-N。"""
+        key = (round_id, training_step, rank)
+        async with self._lock:
+            session = self._uploads.get(key)
+            if session is None:
+                # 已被 abort/轮次失效清理：幂等返回，不再落盘
+                raise InvalidState("写盘会话已失效（可能轮次已重组），分片未被接收")
+            if session.lease_id != lease_id:
+                raise InvalidLease("租约与写盘会话不匹配")
+            # 完成时再次确认租约、轮次与组员身份仍有效
+            inst, round_ = self._authorize_round_member_locked(lease_id, round_id)
+            if round_.members.index(inst) != rank:  # pragma: no cover - 由 begin 保证
+                raise InvalidState("rank 与当前组员身份不匹配")
+            if (training_step, rank) in self._committed.get(round_id, set()):
+                self._uploads.pop(key, None)
+                raise ShardAlreadyExists("分片已落盘，重传不会覆盖已有分片")
+
+            final_path = await asyncio.to_thread(
+                self.fs.commit_shard, round_id, training_step, rank, session.tmp_path
+            )
+            self._uploads.pop(key, None)
+            self._committed.setdefault(round_id, set()).add((training_step, rank))
+            received = self.fs.staged_shards(round_id, training_step)
+            logger.info(
+                "分片落盘: round=%d step=%d rank=%d -> %s（已收 %d/%d）",
+                round_id,
+                training_step,
+                rank,
+                final_path,
+                len(received),
+                len(round_.members),
+            )
+            return {
+                "event": "shard_received",
+                "round_id": round_id,
+                "training_step": training_step,
+                "rank": rank,
+                "received_ranks": received,
+                "world_size": len(round_.members),
+                "complete": len(received) == len(round_.members),
+            }
+
+    async def abort_shard_upload(
+        self, lease_id: str, round_id: int, training_step: int, rank: int
+    ) -> None:
+        """写盘失败/客户端断连：摘除会话并尽力删除临时文件（幂等）。"""
+        key = (round_id, training_step, rank)
+        async with self._lock:
+            session = self._uploads.pop(key, None)
+            tmp_path = session.tmp_path if session is not None else None
+        if tmp_path is not None:
+            await asyncio.to_thread(self.fs.remove_path, tmp_path)
+
+    def _all_member_leases_valid_locked(self, round_: Round) -> bool:
+        """发布前确认该轮全组租约仍然有效（成员未过期、未被摘除）。"""
+        now = self._time()
+        for inst in round_.members:
+            current = self._instances.get(inst.instance_id)
+            if current is None or current.expires_at <= now:
+                return False
+        return True
+
+    async def publish_checkpoint(
+        self, lease_id: str, round_id: int, training_step: int
+    ) -> dict:
+        """发布检查点。
+
+        前置条件（任一不满足即拒绝）：
+          * 租约有效且持有者是该轮组员；
+          * 该轮仍活跃，且发布瞬间全组租约仍有效；
+          * 同轮同步的全部分片均已落盘，且没有在途写盘。
+        提升为不可变目录后再做一次全组租约复核，复核失败则回滚。
+        只有更高训练步才会更新最新检查点。
+        """
+        async with self._lock:
+            inst, round_ = self._authorize_round_member_locked(lease_id, round_id)
+            if (round_id, training_step) in self._publishing:
+                raise PublishingInProgress("该检查点正在发布中")
+            existing = next(
+                (
+                    meta
+                    for meta in self._checkpoints.values()
+                    if meta.round_id == round_id and meta.training_step == training_step
+                ),
+                None,
+            )
+            if existing is not None:
+                raise ShardAlreadyExists("该轮次/训练步的检查点已发布，不能重复发布")
+            if not self._all_member_leases_valid_locked(round_):
+                raise LeaseExpired("发布前发现有组员租约已失效，不能发布检查点")
+
+            expected_ranks = list(range(len(round_.members)))
+            staged = self.fs.staged_shards(round_id, training_step)
+            if sorted(staged) != expected_ranks:
+                raise StagingIncomplete(
+                    f"分片未齐：需要 rank {expected_ranks}，已落盘 {staged}"
+                )
+            in_flight = [
+                rank
+                for (rid, step, rank) in self._uploads
+                if rid == round_id and step == training_step
+            ]
+            if in_flight:  # pragma: no cover - 与 staged 互斥，防御性检查
+                raise StagingIncomplete(f"仍有 rank {in_flight} 的分片在写盘中")
+
+            checkpoint_id = self.next_checkpoint_id
+            self.next_checkpoint_id += 1
+            self._publishing.add((round_id, training_step))
+
+        # 磁盘提升在锁外执行：期间报到、续租、已发布检查点读取照常处理
+        try:
+            meta = await asyncio.to_thread(
+                self.fs.promote,
+                checkpoint_id=checkpoint_id,
+                round_id=round_id,
+                training_step=training_step,
+                ranks=expected_ranks,
+                created_at=time.time(),
+            )
+        except BaseException:
+            async with self._lock:
+                self._publishing.discard((round_id, training_step))
+                self.next_checkpoint_id -= 1
+            raise
+
+        async with self._lock:
+            self._publishing.discard((round_id, training_step))
+            # 提升完成后复核：轮次仍活跃且全组租约仍有效，否则回滚本次发布
+            current_round = self.active_round
+            # 并发发布竞态兜底：另一发布可能已提交同一 (轮次, 训练步)
+            duplicate = any(
+                meta.round_id == round_id and meta.training_step == training_step
+                for meta in self._checkpoints.values()
+            )
+            rollback = (
+                duplicate
+                or current_round is None
+                or current_round.round_id != round_id
+                or not self._all_member_leases_valid_locked(current_round)
+            )
+            rollback_dir = self.fs.checkpoint_dir(checkpoint_id) if rollback else None
+            if rollback:
+                self.next_checkpoint_id -= 1
+                # 轮次失效累积的暂存清理也一并取出，锁外统一处理
+                extra_cleanup = self._drain_fs_cleanup_locked()
+            else:
+                extra_cleanup = []
+                self._checkpoints[checkpoint_id] = meta
+                updated_latest = (
+                    self._latest is None or meta.training_step > self._latest.training_step
+                )
+                if updated_latest:
+                    self._latest = meta
+                payload = {
+                    "event": "checkpoint_published",
+                    "updated_latest": updated_latest,
+                    **self._checkpoint_payload(meta),
+                }
+                # 暂存目录已提升，锁外清理空目录（失败仅日志，不影响发布结果）
+                staging_dir = self.fs.staging_dir(round_id, training_step)
+
+        # 所有磁盘操作都在锁外：期间报到、续租、读取照常
+        if rollback:
+            await asyncio.to_thread(self.fs.remove_path, rollback_dir)
+            for path in extra_cleanup:
+                await asyncio.to_thread(self.fs.remove_path, path)
+            raise LeaseExpired(
+                "发布完成时轮次或全组租约已失效，本次发布已回滚，请重组后重试"
+            )
+
+        await asyncio.to_thread(self.fs.remove_path, staging_dir)
+        logger.info(
+            "检查点已发布: id=%d round=%d step=%d ranks=%s 更新最新=%s",
+            checkpoint_id,
+            round_id,
+            training_step,
+            meta.ranks,
+            payload["updated_latest"],
+        )
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # 检查点读取（不需要租约；写盘与发布在锁外时这些读取照常）
+    # ------------------------------------------------------------------ #
+    def _checkpoint_payload(self, meta: CheckpointMeta) -> dict:
+        return {
+            "checkpoint_id": meta.checkpoint_id,
+            "round_id": meta.round_id,
+            "training_step": meta.training_step,
+            "ranks": list(meta.ranks),
+            "world_size": meta.world_size,
+            "created_at": meta.created_at,
+        }
+
+    def list_checkpoints(self) -> dict:
+        items = [
+            self._checkpoint_payload(self._checkpoints[cid])
+            for cid in sorted(self._checkpoints)
+        ]
+        return {
+            "checkpoints": items,
+            "latest": self._checkpoint_payload(self._latest) if self._latest else None,
+        }
+
+    def latest_checkpoint(self) -> dict:
+        if self._latest is None:
+            raise CheckpointNotFound("尚无已发布的检查点")
+        return self._checkpoint_payload(self._latest)
+
+    def get_checkpoint(self, checkpoint_id: int) -> dict:
+        meta = self._checkpoints.get(checkpoint_id)
+        if meta is None:
+            raise CheckpointNotFound(f"检查点 {checkpoint_id} 不存在或未发布")
+        return self._checkpoint_payload(meta)
+
+    def shard_file_path(self, checkpoint_id: int, rank: int) -> Path:
+        """解析下载分片的磁盘路径；检查点/rank 缺失返回 404。"""
+        meta = self._checkpoints.get(checkpoint_id)
+        if meta is None:
+            raise CheckpointNotFound(f"检查点 {checkpoint_id} 不存在或未发布")
+        if rank not in meta.ranks:
+            raise CheckpointNotFound(
+                f"检查点 {checkpoint_id} 中没有 rank {rank} 的分片（ranks={meta.ranks}）"
+            )
+        path = self.fs.shard_path(checkpoint_id, rank)
+        if not path.is_file():  # pragma: no cover - 启动扫描已保证
+            raise CheckpointNotFound(f"分片文件丢失: {path.name}")
+        return path
+
+    # ------------------------------------------------------------------ #
     # 观测
     # ------------------------------------------------------------------ #
     def snapshot(self) -> dict:
@@ -463,4 +886,20 @@ class RendezvousStore:
                 for inst in sorted(self._instances.values(), key=lambda i: i.instance_id)
             ],
             "waiting_lease_ids": list(self._waiters.keys()),
+            "checkpoints": {
+                "latest": self._checkpoint_payload(self._latest) if self._latest else None,
+                "published_ids": sorted(self._checkpoints),
+                "active_uploads": [
+                    {
+                        "round_id": s.round_id,
+                        "training_step": s.training_step,
+                        "rank": s.rank,
+                    }
+                    for s in self._uploads.values()
+                ],
+                "publishing": [
+                    {"round_id": rid, "training_step": step}
+                    for rid, step in sorted(self._publishing)
+                ],
+            },
         }

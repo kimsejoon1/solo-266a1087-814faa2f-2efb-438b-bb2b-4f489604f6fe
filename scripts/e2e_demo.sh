@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # 手工端到端验证脚本（依赖 curl + python3 标准库）
 # 建议配合：RENDEZVOUS_LEASE_TTL=8 RENDEZVOUS_REAP_INTERVAL=0.5
+# 启动示例：
+#   RENDEZVOUS_LEASE_TTL=8 RENDEZVOUS_REAP_INTERVAL=0.5 \
+#   RENDEZVOUS_DATA_DIR=/tmp/e2e-data RENDEZVOUS_MAX_SHARD_BYTES=0 \
+#   python -m uvicorn app.main:app --host 127.0.0.1 --port 8088
 set -euo pipefail
 BASE=${BASE:-http://127.0.0.1:8088}
 J() { python3 -c '
@@ -75,5 +79,71 @@ L4=$(echo "$W4" | J 'd["lease_id"]')
 curl -sS -w '\nhttp=%{http_code}\n' "$BASE/wait" -H 'content-type: application/json' \
   -d "{\"lease_id\":\"$L4\",\"last_round_id\":1}"
 
-echo "== 11. 状态总览 =="
+# --------------------------------------------------------------------------- #
+# 检查点流程：复用当前活跃轮次（worker-2 离开后与 worker-3 组成的新轮）
+# --------------------------------------------------------------------------- #
+echo "== 11. 取当前活跃轮次的轮次号与各成员 rank（rank 按 instance_id 字典序） =="
+STATUS=$(curl -sS "$BASE/status")
+RID=$(echo "$STATUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["active_round"]["round_id"])')
+# instance_id -> rank，避免硬编码 rank（关联数组，键可含连字符）
+declare -A RANK_OF
+while read -r NAME R; do RANK_OF["$NAME"]="$R"; done < <(echo "$STATUS" | python3 -c '
+import json,sys
+g = json.load(sys.stdin)["active_round"]
+for m in g["members"]:
+    print(m["instance_id"], m["rank"])')
+R2=${RANK_OF[worker-2]}; R3=${RANK_OF[worker-3]}
+CL1=$(curl -sS "$BASE/checkin" -H 'content-type: application/json' \
+  -d '{"instance_id":"worker-2","address":"10.0.0.2:7000"}' | J 'd["lease_id"]')
+CL2=$(curl -sS "$BASE/checkin" -H 'content-type: application/json' \
+  -d '{"instance_id":"worker-3","address":"10.0.0.3:7000"}' | J 'd["lease_id"]')
+echo "轮次号 RID=$RID，worker-2 rank=$R2，worker-3 rank=$R3"
+
+echo "== 12. 两个 rank 上传训练步 100 的二进制分片 =="
+printf 'binary-shard-rank%s-step100' "$R2" | curl -sS -X PUT \
+  "$BASE/rounds/$RID/steps/100/shards/$R2?lease_id=$CL1" \
+  -H 'content-type: application/octet-stream' --data-binary @- | J 'd'
+printf 'binary-shard-rank%s-step100' "$R3" | curl -sS -X PUT \
+  "$BASE/rounds/$RID/steps/100/shards/$R3?lease_id=$CL2" \
+  -H 'content-type: application/octet-stream' --data-binary @- | J 'd'
+
+echo "== 13. 重传 worker-2 的分片 -> 409 shard_already_exists（已落盘分片不可覆盖） =="
+printf 'OVERWRITE' | curl -sS -w '\nhttp=%{http_code}\n' -X PUT \
+  "$BASE/rounds/$RID/steps/100/shards/$R2?lease_id=$CL1" \
+  -H 'content-type: application/octet-stream' --data-binary @-
+
+echo "== 14. 分片未齐的训练步不能发布 -> 409 staging_incomplete =="
+curl -sS -w '\nhttp=%{http_code}\n' "$BASE/checkpoints/publish" \
+  -H 'content-type: application/json' \
+  -d "{\"lease_id\":\"$CL1\",\"round_id\":$RID,\"training_step\":999}"
+
+echo "== 15. 发布训练步 100 的检查点 =="
+curl -sS "$BASE/checkpoints/publish" -H 'content-type: application/json' \
+  -d "{\"lease_id\":\"$CL1\",\"round_id\":$RID,\"training_step\":100}" | J 'd'
+
+echo "== 16. 查询最新检查点（编号/训练步/rank 列表） =="
+curl -sS "$BASE/checkpoints/latest" | J 'd'
+
+echo "== 17. 恢复端凭编号+rank 下载分片（应与上传字节一致） =="
+curl -sS "$BASE/checkpoints/1/shards/$R2" | od -An -tx1 | head -2
+curl -sS "$BASE/checkpoints/1/shards/$R3"; echo
+
+echo "== 18. 发布一个更低训练步 50：成功但不更新最新检查点 =="
+for PAIR in "$CL1:$R2" "$CL2:$R3"; do
+  LL=${PAIR%%:*}; R=${PAIR##*:}
+  printf "step50-rank%s" "$R" | curl -sS -X PUT \
+    "$BASE/rounds/$RID/steps/50/shards/$R?lease_id=$LL" \
+    -H 'content-type: application/octet-stream' --data-binary @- >/dev/null
+done
+curl -sS "$BASE/checkpoints/publish" -H 'content-type: application/json' \
+  -d "{\"lease_id\":\"$CL1\",\"round_id\":$RID,\"training_step\":50}" \
+  | J '"id=" + str(d["checkpoint_id"]) + " updated_latest=" + str(d["updated_latest"])'
+echo "-- 最新仍是训练步 100，旧编号 2 仍可下载："
+curl -sS "$BASE/checkpoints/latest" | J '"latest id=" + str(d["checkpoint_id"]) + " step=" + str(d["training_step"])'
+curl -sS "$BASE/checkpoints/2/shards/$R2"; echo
+
+echo "== 19. 检查点列表 =="
+curl -sS "$BASE/checkpoints" | python3 -m json.tool
+
+echo "== 20. 状态总览（含检查点观测字段） =="
 curl -sS "$BASE/status" | python3 -m json.tool

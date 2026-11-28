@@ -24,7 +24,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from typing import Any, Optional
 
 
@@ -105,6 +104,57 @@ class RendezvousClient:
             # 长轮询：HTTP 超时比应用超时略宽
             timeout=timeout + 5,
         )
+
+    # ------------------------------------------------------------------ #
+    # 检查点：分片上传 / 发布 / 恢复下载
+    # ------------------------------------------------------------------ #
+    def upload_shard(self, round_id: int, training_step: int, rank: int, blob: bytes) -> dict[str, Any]:
+        """上传一个二进制分片；已落盘分片重传会收到 409，不会被覆盖。"""
+        assert self.lease_id is not None
+        url = (
+            f"{self.server}/rounds/{round_id}/steps/{training_step}/shards/{rank}"
+            f"?lease_id={self.lease_id}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=blob,
+            headers={"content-type": "application/octet-stream"},
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RendezvousClientError(exc.code, json.loads(exc.read())) from None
+
+    def publish_checkpoint(self, round_id: int, training_step: int) -> dict[str, Any]:
+        """发布检查点：要求同轮同步全部分片落盘且全组租约仍有效。"""
+        assert self.lease_id is not None
+        return self._post(
+            "/checkpoints/publish",
+            {
+                "lease_id": self.lease_id,
+                "round_id": round_id,
+                "training_step": training_step,
+            },
+            timeout=30,
+        )
+
+    def latest_checkpoint(self) -> Optional[dict[str, Any]]:
+        """查询最新检查点；尚无检查点时返回 None。"""
+        try:
+            with urllib.request.urlopen(f"{self.server}/checkpoints/latest", timeout=10) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise RendezvousClientError(exc.code, json.loads(exc.read())) from None
+
+    def download_shard(self, checkpoint_id: int, rank: int) -> bytes:
+        """恢复端凭检查点编号与 rank 下载二进制分片。"""
+        url = f"{self.server}/checkpoints/{checkpoint_id}/shards/{rank}"
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            return resp.read()
 
     # ------------------------------------------------------------------ #
     def _renew_loop(self) -> None:

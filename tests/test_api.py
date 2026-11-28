@@ -13,13 +13,15 @@ from app.main import create_app
 
 
 @pytest.fixture
-def client():
+def client(tmp_path):
     settings = Settings(
         world_size=2,
         lease_ttl=1.0,          # 短租约，便于测试真实过期
         reap_interval=0.05,
         max_wait=10.0,
         default_wait=1.0,
+        data_dir=str(tmp_path / "data"),
+        max_shard_bytes=0,      # 测试不限制分片大小
     )
     app = create_app(settings)
     with TestClient(app) as c:

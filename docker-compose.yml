@@ -13,8 +13,15 @@ services:
       # 等组长轮询默认/最大等待秒数
       RENDEZVOUS_DEFAULT_WAIT: "30"
       RENDEZVOUS_MAX_WAIT: "300"
+      # 检查点分片与已发布检查点的落盘目录（挂载为卷，重启后只恢复已发布检查点）
+      RENDEZVOUS_DATA_DIR: "/data"
+      # 单个分片体积上限（字节），0 表示不限制；默认 512 MiB
+      RENDEZVOUS_MAX_SHARD_BYTES: "536870912"
     ports:
       - "8000:8000"
+    volumes:
+      # 已发布检查点持久化；未发布的暂存分片在容器重启时自动清空
+      - rendezvous-data:/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status==200 else 1)"]
@@ -22,3 +29,6 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+
+volumes:
+  rendezvous-data:

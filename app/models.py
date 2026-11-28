@@ -31,3 +31,9 @@ class WaitRequest(BaseModel):
         ge=0.1,
         description="长轮询等待秒数；缺省用服务端默认值，受 RENDEZVOUS_MAX_WAIT 上限约束",
     )
+
+
+class PublishCheckpointRequest(BaseModel):
+    lease_id: str = Field(min_length=1, description="报到时签发的租约 ID")
+    round_id: int = Field(ge=1, description="分片所属轮次号")
+    training_step: int = Field(ge=0, description="检查点对应的训练步（非负整数）")
